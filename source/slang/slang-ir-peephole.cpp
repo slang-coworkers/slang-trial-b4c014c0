@@ -10,6 +10,77 @@
 
 namespace Slang
 {
+// Compares two integer operands of IR types (array element counts, matrix row/column
+// counts) for equality, by value when both are literals and by identity otherwise.
+static bool _areEqualCountOperands(IRInst* left, IRInst* right)
+{
+    auto leftLit = as<IRIntLit>(left);
+    auto rightLit = as<IRIntLit>(right);
+    if (leftLit && rightLit)
+        return leftLit->getValue() == rightLit->getValue();
+    return left == right;
+}
+
+// Do `fromType` and `toType` differ only in the matrix layout operand, either as matrix
+// types or, recursively, as arrays of them? Layout is a property of how a matrix is packed
+// in memory, not of its value, so a cast between such types preserves every value.
+static bool _typesDifferOnlyInMatrixLayout(IRType* fromType, IRType* toType)
+{
+    if (auto fromMatrixType = as<IRMatrixType>(fromType))
+    {
+        auto toMatrixType = as<IRMatrixType>(toType);
+        if (!toMatrixType)
+            return false;
+        return isTypeEqual(fromMatrixType->getElementType(), toMatrixType->getElementType()) &&
+               _areEqualCountOperands(fromMatrixType->getRowCount(), toMatrixType->getRowCount()) &&
+               _areEqualCountOperands(
+                   fromMatrixType->getColumnCount(),
+                   toMatrixType->getColumnCount());
+    }
+
+    auto fromArrayType = as<IRArrayTypeBase>(fromType);
+    auto toArrayType = as<IRArrayTypeBase>(toType);
+    if (!fromArrayType || !toArrayType)
+        return false;
+    auto fromCountLit = as<IRIntLit>(fromArrayType->getElementCount());
+    auto toCountLit = as<IRIntLit>(toArrayType->getElementCount());
+    if (!fromCountLit || !toCountLit || fromCountLit->getValue() != toCountLit->getValue())
+        return false;
+    return _typesDifferOnlyInMatrixLayout(
+        (IRType*)fromArrayType->getElementType(),
+        (IRType*)toArrayType->getElementType());
+}
+
+// Convert `val` to `toType` when the two differ only in matrix layout (see
+// `_typesDifferOnlyInMatrixLayout`), recursively through arrays. Returns null if the shape
+// is not a concrete-sized array that can be converted element-wise; matrix leaves go
+// through `emitCast`, the same lowering a scalar matrix layout cast uses.
+static IRInst* _emitMatrixLayoutCast(IRBuilder* builder, IRType* toType, IRInst* val)
+{
+    if (as<IRMatrixType>(toType))
+        return builder->emitCast(toType, val);
+
+    auto toArrayType = as<IRArrayTypeBase>(toType);
+    if (!toArrayType)
+        return nullptr;
+    auto countLit = as<IRIntLit>(toArrayType->getElementCount());
+    if (!countLit)
+        return nullptr;
+    auto count = (UInt)countLit->getValue();
+    List<IRInst*> elems;
+    elems.setCount((Index)count);
+    for (UInt i = 0; i < count; ++i)
+    {
+        auto element = builder->emitElementExtract(val, i);
+        auto convertedElement =
+            _emitMatrixLayoutCast(builder, toArrayType->getElementType(), element);
+        if (!convertedElement)
+            return nullptr;
+        elems[(Index)i] = convertedElement;
+    }
+    return builder->emitMakeArray(toType, count, elems.getBuffer());
+}
+
 struct PeepholeContext : InstPassBase
 {
     PeepholeContext(IRModule* inModule)
@@ -1525,6 +1596,23 @@ struct PeepholeContext : InstPassBase
                                     }
                                     auto newInst =
                                         builder.emitMakeVector(toType, count, elems.getBuffer());
+                                    inst->replaceUsesWith(newInst);
+                                    maybeRemoveOldInst(inst);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        // array -> array whose element types differ only in matrix layout,
+                        // e.g. an explicitly `row_major` array cast to a plain array. No
+                        // emitter can print a cast of a whole array, so convert it
+                        // element-wise; each element is the same matrix layout cast that a
+                        // scalar conversion lowers to.
+                        else if (as<IRArrayTypeBase>(toType))
+                        {
+                            if (_typesDifferOnlyInMatrixLayout(fromType, toType))
+                            {
+                                if (auto newInst = _emitMatrixLayoutCast(&builder, toType, val))
+                                {
                                     inst->replaceUsesWith(newInst);
                                     maybeRemoveOldInst(inst);
                                     changed = true;

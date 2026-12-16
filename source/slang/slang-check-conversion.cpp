@@ -1724,6 +1724,42 @@ bool SemanticsVisitor::isEnumToBuiltinScalarConversionEnabled(EnumDecl* enumDecl
     return translationUnit && translationUnit->sourceLanguage == SourceLanguage::HLSL;
 }
 
+// Do these array types have the same shape, with element matrix types that differ only in
+// their layout operand (recursively, for nested arrays)? Layout is a property of how a
+// matrix is packed in memory, not of its value, so such arrays hold the same values.
+static bool _arraysDifferOnlyInMatrixLayout(
+    ArrayExpressionType* fromArrayType,
+    ArrayExpressionType* toArrayType)
+{
+    if (fromArrayType->isUnsized() || toArrayType->isUnsized())
+        return false;
+
+    auto fromElementCount = fromArrayType->getElementCount();
+    auto toElementCount = toArrayType->getElementCount();
+    if (!fromElementCount || !toElementCount || !fromElementCount->equals(toElementCount))
+        return false;
+
+    auto fromElementType = fromArrayType->getElementType();
+    auto toElementType = toArrayType->getElementType();
+
+    if (auto fromMatrixType = as<MatrixExpressionType>(fromElementType))
+    {
+        auto toMatrixType = as<MatrixExpressionType>(toElementType);
+        if (!toMatrixType)
+            return false;
+        return fromMatrixType->getElementType()->equals(toMatrixType->getElementType()) &&
+               fromMatrixType->getRowCount()->equals(toMatrixType->getRowCount()) &&
+               fromMatrixType->getColumnCount()->equals(toMatrixType->getColumnCount());
+    }
+
+    auto fromElementArrayType = as<ArrayExpressionType>(fromElementType);
+    auto toElementArrayType = as<ArrayExpressionType>(toElementType);
+    if (!fromElementArrayType || !toElementArrayType)
+        return false;
+
+    return _arraysDifferOnlyInMatrixLayout(fromElementArrayType, toElementArrayType);
+}
+
 bool SemanticsVisitor::_coerce(
     CoercionSite site,
     Type* toType,
@@ -2330,6 +2366,33 @@ bool SemanticsVisitor::_coerce(
                     auto castExpr = getASTBuilder()->create<BuiltinCastExpr>();
                     castExpr->type = toType;
                     castExpr->loc = fromExpr->loc;
+                    castExpr->base = fromExpr;
+                    *outToExpr = castExpr;
+                }
+                return true;
+            }
+        }
+    }
+
+    // The same holds for arrays whose element matrix types differ only in layout, so an
+    // explicitly `row_major`/`column_major` array can be passed to, or assigned to, a plain
+    // array of the same matrix type.
+    if (auto fromArrayType = as<ArrayExpressionType>(fromType))
+    {
+        if (auto toArrayType = as<ArrayExpressionType>(toType))
+        {
+            if (_arraysDifferOnlyInMatrixLayout(fromArrayType, toArrayType))
+            {
+                if (outCost)
+                {
+                    *outCost = kConversionCost_MatrixLayout;
+                }
+                if (outToExpr)
+                {
+                    auto castExpr = getASTBuilder()->create<BuiltinCastExpr>();
+                    castExpr->type = toType;
+                    if (fromExpr)
+                        castExpr->loc = fromExpr->loc;
                     castExpr->base = fromExpr;
                     *outToExpr = castExpr;
                 }
